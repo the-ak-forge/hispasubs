@@ -41,10 +41,10 @@ namespace_id = "1001"
 # base64url de configuración sin redactar y duplicaba el consumo de cuota;
 # `invocation_logs = true` + el log resumen de `/subtitles` ya conservan
 # `cpu_time_ms`, `wall_time_ms` y la latencia detallada por oleada.
-# Presupuesto Free: 200k eventos de log/día (retención 3 días); las rutas
-# /logo.svg y /favicon.ico son assets y NO generan invocaciones. Ojo: desde
-# el 1/12/2026 Workers Logs/Traces pasan a la precios de Cloudflare
-# Observability — vigilar el volumen ese mes.
+# Presupuesto Free (Cloudflare Observability, vigente desde 1/12/2026):
+# 0,5 GB (500 MB) de ingesta/día con 7 días de retención; las rutas /logo.svg y
+# /favicon.ico son assets y NO generan invocaciones (~171 MB/día reales medidos
+# en dic/2026, pico 230 MB/día).
 [observability.logs]
 enabled = true
 head_sampling_rate = 1

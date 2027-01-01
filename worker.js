@@ -1,6 +1,16 @@
 // ============================================================================
-// HispaSubs — Cloudflare Worker v1.4.46
+// HispaSubs — Cloudflare Worker v1.4.47
 // Addon de Stremio: subtítulos en español clasificados por dialecto.
+//
+// v1.4.47 (01/01/2027):
+//  - [SINCRONÍA / ORDEN POR RELEASE ACTIVO POR DEFECTO] Tras dos meses de medición en sombra
+//    (`rel=<web|disco> match=<k>/<n> p1=no` en ~12,1 % de peticiones con `filename`), el
+//    desempate estable por origen (`web` vs `disco`) dentro de cada bloque de dialecto pasa a
+//    estar ACTIVO por defecto en MISS y HIT (vía cabecera interna `x-sub-rel` en Cache API, sin
+//    fragmentar caché ni exponerse al cliente). Se conserva `RELEASE_ORDER=0` (`0`/`false`) como
+//    interruptor de apagado inmediato.
+//  - [LIMPIEZA] Se retiran los flags experimentales inactivos `LEXICON_EXTRA` (`ES_VOSOTROS_RE` y
+//    `DICT_*_EXTRA`) y `SUBDL_EPFILTER` (`releaseMatchesEp` y log `epfiltro`).
 //
 // v1.4.46 (13/11/2026):
 //  - [LANG_VERIFY / looksSpanish] Segunda señal: densidad de palabras funcionales de otros idiomas
@@ -662,17 +672,6 @@ const DICT_ES_WEAK = /(?<![\p{L}\p{N}_])(?:vale|jod(?:e|es|en|emos|er|a|as|an|í
 // "OS" en mayúsculas (Operating System) no casa nunca.
 const DICT_ES_WEAK_CS = /(?<![\p{L}\p{N}_])[oO]s(?![\p{L}\p{N}_])/gu;
 const DICT_LAT_WEAK = /(?<![\p{L}\p{N}_])(?:papa[s]?|neta[s]?|ustedes|fome[s]?|carajo)(?![\p{L}\p{N}_])/giu;
-
-// v1.4.39: Candidatos de ampliación léxica (activables con LEXICON_EXTRA para evaluación A/B).
-//  - ES_VOSOTROS_RE: desinencias verbales de 2ª persona plural de España (-áis / -éis, más "vais").
-//    Excluye los verbos que ya están en DICT_ES (tenéis, estáis, aparcáis, curráis, flipáis,
-//    enfadáis) para no puntuar doble, así como préstamos nominales (bonsáis, espráis, jerséis) y
-//    palabras con hiato -aí-/-eí- (país, maíz, anís, raíz, seis). No usa -ís genérico.
-const ES_VOSOTROS_RE = /(?<![\p{L}\p{N}_])(?!(?:(?:ten[eé]|est[aá]|aparc[aá]|aparqu[eé]|curr[aáeé]|flip[aáeé]|enfad[aáeé]|bons[aá]|espr[aá]|jers[eé])is|(?:pa[ií]|ma[ií]|an[ií]|ra[ií]|se[ií]?)s)(?![\p{L}\p{N}_]))(?:vais|[\p{L}]{2,}(?:áis|éis))(?![\p{L}\p{N}_])/giu;
-const DICT_ES_EXTRA = /(?<![\p{L}\p{N}_])(?:cojones|coño|maj[oa]s?|cutres?|pij[oa]s?|chorradas?)(?![\p{L}\p{N}_])/giu;
-const DICT_LAT_EXTRA = /(?<![\p{L}\p{N}_])(?:ahorita|chambas?|cuates?|h[ií]jole|nom[aá]s|[aá]ndale|pinches?|culer[oa]s?|nac[oa]s?|popotes?|(?<!(?<![\p{L}\p{N}_])de\s+)panas?(?!\s+de\s)|bac[aá]n(?:es)?|duraznos?|frutillas?|polleras?|remeras?|mij[oa]s?)(?![\p{L}\p{N}_])|[¿¡]\s*mande\s*\?/giu;
-const DICT_ES_WEAK_EXTRA = /(?<![\p{L}\p{N}_])(?:colegas?(?!\s+(?:del\s+(?:trabajo|hospital|partido|instituto|senado)|m[eé]dicos?|cient[ií]ficos?))|gafas)(?![\p{L}\p{N}_])/giu;
-const DICT_LAT_WEAK_EXTRA = /(?<![\p{L}\p{N}_])(?:boletos?(?!\s+de\s+(?:loter[ií]a|rifa))|lana(?!\s+(?:de\s+(?:oveja|cordero|merino|alpaca|vidrio|roca|acero)|virgen|mineral)))(?![\p{L}\p{N}_])/giu;
 // Guarda contra archivos en portugués mal etiquetados como español (donde
 // "carro", "celular" o "estacionamento" darían falso positivo Latino). Sin
 // flag `i` para que "Ã" de mojibake UTF-8 no cuente como tilde portuguesa,
@@ -1352,7 +1351,7 @@ function initPage() {
 
 const getManifest = (host) => ({
   id: "org.hispasubs.addon",
-  version: "1.4.46",
+  version: "1.4.47",
   name: "HispaSubs",
   // Descripción ESTÁTICA (no depende de la config del usuario).
   description:
@@ -1494,56 +1493,11 @@ const getOpenSubtitlesV3 = async (type, fullId) => {
   }
 };
 
-// Comprueba si el nombre de release contiene el episodio (y temporada si aplica)
-// solicitado para rescatar subtítulos mal etiquetados numéricamente en SubDL.
-// Trata ceros a la izquierda (E01 == E1 == 1) y evita falsos positivos (E19 != 1).
-const releaseMatchesEp = (rel, reqSeason, reqEp) => {
-  if (!rel || typeof rel !== "string" || reqEp === null) return false;
-  const sStr = rel.toLowerCase();
-
-  // 1. Patrón Season + Episode: S01E05, S1E5, S01.E05, S01_E05, 1x05
-  const seRe = /(?:^|[^a-z0-9])(?:s(\d+)[._\s-]*e|(\d+)x)0*(\d+)(?![0-9a-z])/gi;
-  let match;
-  while ((match = seRe.exec(sStr)) !== null) {
-    const sNum = Number(match[1] !== undefined ? match[1] : match[2]);
-    const eNum = Number(match[3]);
-    if (reqSeason !== null && sNum !== reqSeason) {
-      continue;
-    }
-    if (eNum === reqEp) {
-      return true;
-    }
-  }
-
-  // 2. Si hay una temporada explícita diferente, no rescatar por episodio suelto
-  if (reqSeason !== null) {
-    const standaloneSeasonRe = /(?:^|[^a-z0-9])(?:s|season)[._\s-]*(\d+)(?![0-9a-z])/gi;
-    let sMatch;
-    while ((sMatch = standaloneSeasonRe.exec(sStr)) !== null) {
-      if (Number(sMatch[1]) !== reqSeason) {
-        return false;
-      }
-    }
-  }
-
-  // 3. Patrón solo Episode: E05, E5, Ep.05, Ep 5
-  const epOnlyRe = /(?:^|[^a-z0-9])(?:ep?|episode)[._\s-]*0*(\d+)(?![0-9a-z])/gi;
-  let epMatch;
-  while ((epMatch = epOnlyRe.exec(sStr)) !== null) {
-    const eNum = Number(epMatch[1]);
-    if (eNum === reqEp) {
-      return true;
-    }
-  }
-
-  return false;
-};
-
 // 2. SubDL
 // Resultado vacío marcado como "no utilizable" (clave rechazada, cuota agotada,
 // status:false): el router NO lo cachea en el namespace compartido `k_subdl`.
 const unusableSubDL = () => Object.assign([], { unusable: true });
-const getSubDL = async (imdbId, season, episode, apiKey, mediaType = "movie", env = {}) => {
+const getSubDL = async (imdbId, season, episode, apiKey, mediaType = "movie") => {
   // Sin clave no se consulta nada. Antes se escribía un log por petición
   // ("sin api_key"): en producción ocupaba el 14 % de los 1000 eventos
   // exportables (ventana de 46 min). Ahora la línea de diagnóstico por título
@@ -1587,23 +1541,7 @@ const getSubDL = async (imdbId, season, episode, apiKey, mediaType = "movie", en
       console.log(`[SubDL] 0 resultados para ${imdbId} (${subdlType}${season ? ` s${season}e${episode}` : ""})`);
     }
 
-    const hasNumericEp = mediaType === "series" && season && episode && /^\d+$/.test(season) && /^\d+$/.test(episode);
-    const reqEp = hasNumericEp ? Number(episode) : null;
-    const reqSeason = hasNumericEp ? Number(season) : null;
-    const epFilterMode = env && typeof env.SUBDL_EPFILTER === "string"
-      ? env.SUBDL_EPFILTER.trim().toLowerCase()
-      : (env && env.SUBDL_EPFILTER === true ? "1" : "");
-    const isFilterActive = epFilterMode === "1" || epFilterMode === "true";
-    const isFilterLog = epFilterMode === "log";
-    const discardCandidates = [];
-    const numOrNull = (v) =>
-      v === "" || v === null || v === undefined || typeof v === "boolean"
-        ? null
-        : Number.isFinite(Number(v))
-        ? Number(v)
-        : null;
     const droppedLang = {};
-    let droppedEp = 0;
     const out = data.subtitles
       .map((sub, i) => {
         if (!sub || typeof sub.url !== "string" || !sub.url.trim()) return null;
@@ -1615,35 +1553,6 @@ const getSubDL = async (imdbId, season, episode, apiKey, mediaType = "movie", en
         if (declared && !SUBDL_ES_LANG_RE.test(declared)) {
           droppedLang[declared] = (droppedLang[declared] || 0) + 1;
           return null;
-        }
-        // Pre-filtrado de episodio/rango en series: bajo SUBDL_EPFILTER (log o 1/true).
-        // Por defecto (apagado): no descarta (comportamiento idéntico a v1.4.41).
-        // Con 1/true descarta si el episodio explícito o rango no incluye el pedido,
-        // salvo que el release_name respalde el episodio pedido.
-        // Con log registra sin descartar.
-        let candidateForDiscard = false;
-        if (reqEp !== null) {
-          const subEp = numOrNull(sub.episode);
-          const subFrom = numOrNull(sub.episode_from);
-          const subEnd = numOrNull(sub.episode_end);
-          if (subFrom !== null && subEnd !== null && subEnd >= subFrom && subEnd > 0) {
-            if (reqEp < subFrom || reqEp > subEnd) {
-              candidateForDiscard = true;
-            }
-          } else if (!sub.full_season && subEp !== null && subEp > 0 && subEp !== reqEp) {
-            candidateForDiscard = true;
-          }
-          if (candidateForDiscard && releaseMatchesEp(sub.release_name || sub.name || "", reqSeason, reqEp)) {
-            candidateForDiscard = false;
-          }
-        }
-        if (candidateForDiscard) {
-          if (isFilterLog) {
-            discardCandidates.push(sub);
-          } else if (isFilterActive) {
-            droppedEp += 1;
-            return null;
-          }
         }
         // SubDL devuelve URLs RELATIVAS ("/subtitle/111-222.zip", según la doc
         // oficial). El guard de seguridad iba ANTES de absolutizar, así que
@@ -1690,25 +1599,10 @@ const getSubDL = async (imdbId, season, episode, apiKey, mediaType = "movie", en
         };
       })
       .filter(Boolean); // entradas malformadas se descartan una a una
-    if (isFilterLog && hasNumericEp) {
-      const examples = discardCandidates.slice(0, 5).map((s) => ({
-        episode: s.episode,
-        episode_from: s.episode_from,
-        episode_end: s.episode_end,
-        full_season: s.full_season,
-        release_name: String(s.release_name || s.name || "").slice(0, 60),
-      }));
-      const sTag = String(season).padStart(2, "0");
-      const eTag = String(episode).padStart(2, "0");
-      console.log(
-        `[SubDL] epfiltro (log): ${discardCandidates.length} de ${data.subtitles.length} se habrían descartado (pedido s${sTag}e${eTag})` +
-        (examples.length > 0 ? ` ${JSON.stringify(examples)}` : "")
-      );
-    }
     // Caso que antes quedaba mudo: la API devuelve subs pero ninguno con url
     // descargable (p.ej. solo referencias a página web). Sin este log, "SubDL=0"
     // sería indistinguible de "0 resultados".
-    if (data.subtitles.length > 0 && out.length === 0 && Object.keys(droppedLang).length === 0 && droppedEp === 0) {
+    if (data.subtitles.length > 0 && out.length === 0 && Object.keys(droppedLang).length === 0) {
       console.error(`[SubDL] ${data.subtitles.length} subs en la respuesta pero ninguno con url descargable`);
     }
     // Propiedad auxiliar de la lista (igual que `nearMiss` en OS-V3).
@@ -1891,7 +1785,7 @@ const unclassified = (sub, finalUrl, failed = false, sdh = false) => ({
 // (209 archivos grandes comparados) mostraron que el texto completo solo convierte
 // veredictos Neutro/📄 en dialecto, sin saltos Castellano<->Latino y sin pérdida de
 // precisión frente a las etiquetas `spl`/`spn`, a ~0,34 ms de media por archivo grande.
-const scoreText = (rawText, diag = {}, useExtra = false) => {
+const scoreText = (rawText, diag = {}) => {
   if (typeof rawText !== "string" || !rawText) return null;
   const text = rawText;
 
@@ -1907,21 +1801,18 @@ const scoreText = (rawText, diag = {}, useExtra = false) => {
   // Los términos ambiguos (WEAK) valen 0,25: "No vale la pena", "el Papa",
   // "ganancia neta" o un "ustedes" formal de España ya no deciden solos.
   const score = (dict, weight) => (text.match(dict) || []).length * weight;
-  const extra = Boolean(useExtra);
   // Una sola pasada por diccionario fuerte: strongEs/strongLat alimentan tanto
   // las puntuaciones por dialecto como strongTotal (antes se volvían a
   // recorrer, duplicando el coste léxico).
-  const strongEs = score(DICT_ES, 1) + (extra ? score(DICT_ES_EXTRA, 1) + score(ES_VOSOTROS_RE, 1) : 0);
-  const strongLat = score(DICT_LAT, 1) + (extra ? score(DICT_LAT_EXTRA, 1) : 0);
+  const strongEs = score(DICT_ES, 1);
+  const strongLat = score(DICT_LAT, 1);
   const esMatches =
     strongEs +
     score(DICT_ES_WEAK, WEAK_WEIGHT) +
-    score(DICT_ES_WEAK_CS, WEAK_WEIGHT) +
-    (extra ? score(DICT_ES_WEAK_EXTRA, WEAK_WEIGHT) : 0);
+    score(DICT_ES_WEAK_CS, WEAK_WEIGHT);
   const latMatches =
     strongLat +
-    score(DICT_LAT_WEAK, WEAK_WEIGHT) +
-    (extra ? score(DICT_LAT_WEAK_EXTRA, WEAK_WEIGHT) : 0);
+    score(DICT_LAT_WEAK, WEAK_WEIGHT);
   const strongTotal = strongEs + strongLat;
   const total = esMatches + latMatches;
   diag.es = esMatches;
@@ -2213,7 +2104,6 @@ const classifySubtitle = async (
   epSuffix = "",
   maxTimeoutMs = 0,
   deadMem = null,
-  lexiconExtra = false,
   verifyAll = false,
   spamCredits = false
 ) => {
@@ -2286,7 +2176,7 @@ const classifySubtitle = async (
     const isPlatform = isPlatformRelease(sub);
 
     const diag = {};
-    const scored = scoreText(text, diag, lexiconExtra);
+    const scored = scoreText(text, diag);
     // len = tamaño del texto analizado en KB (caracteres/1024, redondeado hacia
     // arriba); "+" si se cortó en MAX_ANALYZE_BYTES.
     const lenTag = `${Math.ceil(text.length / 1024)}k${truncated ? "+" : ""}`;
@@ -2391,7 +2281,7 @@ const getCanonicalConfigStr = (config) =>
 // Exportado solo para tests (corpus etiquetado en test_worker.js; el timeout
 // de OS-V3 para fijar su valor en una aserción; y el veredicto anti-spam con
 // sus dos presupuestos para las aserciones de v1.4.2/1.4.3).
-export { errKind, looksSpanish, spanishRatio, NEAR_ES_LANG_RE, scoreText, subtitleCacheUrl, OS_V3_TIMEOUT_MS, spamVerdict, ANALYSIS_BUDGET_PER_SOURCE, ANALYSIS_FETCH_PER_SOURCE, CLASSIFY_BUDGET_MS, WAVE2_MAX_W1_MS, rateLimitFallback, RATE_MAP_CAP, readCapped, MAX_ANALYZE_BYTES, isSdh, hashContent, SDH_MIN_MATCHES, SDH_ACOUSTIC_RE, dedupWave, getCanonicalConfigStr, isPlatformRelease, PLATFORM_RELEASE_RE, IS_PLATFORM, RELEASE_SOURCE, REF_NAME, releaseSourceOf, normalizeDialectOrder, detectFilenameDialect, extractFilename, resolveDialectTarget, orderSubtitlesByDialect, ES_VOSOTROS_RE, DICT_ES_EXTRA, DICT_LAT_EXTRA, DICT_ES_WEAK_EXTRA, DICT_LAT_WEAK_EXTRA, releaseMatchesEp, getSubDL };
+export { errKind, looksSpanish, spanishRatio, NEAR_ES_LANG_RE, scoreText, subtitleCacheUrl, OS_V3_TIMEOUT_MS, spamVerdict, ANALYSIS_BUDGET_PER_SOURCE, ANALYSIS_FETCH_PER_SOURCE, CLASSIFY_BUDGET_MS, WAVE2_MAX_W1_MS, rateLimitFallback, RATE_MAP_CAP, readCapped, MAX_ANALYZE_BYTES, isSdh, hashContent, SDH_MIN_MATCHES, SDH_ACOUSTIC_RE, dedupWave, getCanonicalConfigStr, isPlatformRelease, PLATFORM_RELEASE_RE, IS_PLATFORM, RELEASE_SOURCE, REF_NAME, releaseSourceOf, normalizeDialectOrder, detectFilenameDialect, extractFilename, resolveDialectTarget, orderSubtitlesByDialect, getSubDL };
 
 // ---------------------------------------------------------------------------
 // Router
@@ -2510,10 +2400,12 @@ export default {
         const filename = extractFilename(url, pathParts, actionIndex);
         const fnDialect = detectFilenameDialect(filename);
         const targetDialect = resolveDialectTarget(config, filename);
+        // v1.4.47: desempate por sincronía de release (`web` vs `disco`) activo por defecto;
+        // `RELEASE_ORDER=0` (o `false`) actúa como kill-switch inmediato.
         const releaseOrderMode = env && typeof env.RELEASE_ORDER === "string"
           ? env.RELEASE_ORDER.trim().toLowerCase()
-          : (env && env.RELEASE_ORDER === true ? "1" : "");
-        const releaseOrderActive = releaseOrderMode === "1" || releaseOrderMode === "true";
+          : (env && env.RELEASE_ORDER === false ? "0" : "");
+        const releaseOrderActive = releaseOrderMode !== "0" && releaseOrderMode !== "false";
         const fileRel = filename ? releaseSourceOf({ releaseName: filename }) : "";
         const targetRelease =
           releaseOrderActive && normalizeDialectOrder(config?.dialectOrder ?? config?.order) !== "none"
@@ -2587,7 +2479,7 @@ export default {
         const tStart = Date.now();
         const [osSubs, sdlSubs] = await Promise.allSettled([
           getOpenSubtitlesV3(type, fullId),
-          getSubDL(imdbId, season, episode, config.subdlKey, type, env),
+          getSubDL(imdbId, season, episode, config.subdlKey, type),
         ]);
 
         // Diagnóstico por fuente: permite ver en los logs de Cloudflare
@@ -2674,9 +2566,6 @@ export default {
         //    ANALYSIS_FETCH_PER_SOURCE = 8 en total por fuente).
         const pBase = proxyBase(env);
         const spamMode = env && env.SPAM_FILTER === "log" ? "log" : "drop";
-        const lexiconExtra = Boolean(
-          env && (env.LEXICON_EXTRA === "1" || env.LEXICON_EXTRA === "true" || env.LEXICON_EXTRA === true)
-        );
         // LANG_VERIFY=1|true|all: aplica `looksSpanish` a TODAS las fuentes (SubDL y OS-V3 `spa`),
         // no solo a OS-V3 `spl`/`spn`. Apagado por defecto: comportamiento idéntico al 1.4.39.
         const verifyAll = Boolean(
@@ -2714,7 +2603,7 @@ export default {
               const delay = (osStaggerW1++) * DOWNLOAD_STAGGER_MS;
               if (delay > 0) await new Promise((r) => setTimeout(r, delay));
             }
-            analyzed[i] = await classifySubtitle(deduped[i], pBase, spamMode, epSuffix, 0, deadMem, lexiconExtra, verifyAll, spamCredits);
+            analyzed[i] = await classifySubtitle(deduped[i], pBase, spamMode, epSuffix, 0, deadMem, verifyAll, spamCredits);
           })
         );
         const w1Ms = Date.now() - tWave1;
@@ -2751,7 +2640,7 @@ export default {
                 const delay = (osStaggerW2++) * DOWNLOAD_STAGGER_MS;
                 if (delay > 0) await new Promise((r) => setTimeout(r, delay));
               }
-              analyzed[i] = await classifySubtitle(deduped[i], pBase, spamMode, epSuffix, remainingMs, deadMem, lexiconExtra, verifyAll, spamCredits);
+              analyzed[i] = await classifySubtitle(deduped[i], pBase, spamMode, epSuffix, remainingMs, deadMem, verifyAll, spamCredits);
             })
           );
           w2Ms = Date.now() - tWave2;
